@@ -11,6 +11,7 @@ const SECTIONS = [
   { href: "/admin/page-layouts", title: "Page Layouts", description: "Control field order per object" },
   { href: "/admin/workflows", title: "Workflows", description: "Field updates, notifications, webhooks" },
   { href: "/admin/cadences", title: "Cadences", description: "Triggers, timings, emails, and API calls for lead sequences" },
+  { href: "/admin/mcp", title: "MCP Gateway", description: "Tokens that let your AI agent read and update the database" },
 ];
 
 export default function AdminHomePage() {
