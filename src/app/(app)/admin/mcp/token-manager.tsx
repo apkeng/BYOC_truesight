@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useTransition } from "react";
-import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -47,11 +46,13 @@ function CopyBlock({ label, text }: { label: string; text: string }) {
 }
 
 export function TokenManager({ endpoint, tokens }: { endpoint: string; tokens: McpTokenRow[] }) {
-  const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [name, setName] = useState("");
   const [newToken, setNewToken] = useState<string | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState<string | null>(null);
+  // Marked here as soon as the server confirms, so the row does not wait for
+  // the revalidated page data to arrive.
+  const [revokedIds, setRevokedIds] = useState<Set<string>>(new Set());
 
   function create(e: React.FormEvent) {
     e.preventDefault();
@@ -63,7 +64,6 @@ export function TokenManager({ endpoint, tokens }: { endpoint: string; tokens: M
       }
       setNewToken(res.token);
       setName("");
-      router.refresh();
     });
   }
 
@@ -71,9 +71,12 @@ export function TokenManager({ endpoint, tokens }: { endpoint: string; tokens: M
     startTransition(async () => {
       const res = await revokeMcpToken(id);
       setConfirmRevoke(null);
-      if (!res.success) toast.error(res.error || "Could not revoke token");
-      else toast.success("Token revoked");
-      router.refresh();
+      if (!res.success) {
+        toast.error(res.error || "Could not revoke token");
+        return;
+      }
+      setRevokedIds((prev) => new Set(prev).add(id));
+      toast.success("Token revoked");
     });
   }
 
@@ -175,7 +178,7 @@ export function TokenManager({ endpoint, tokens }: { endpoint: string; tokens: M
                 <TableCell className="whitespace-nowrap">{formatWhen(t.created_at)}</TableCell>
                 <TableCell className="whitespace-nowrap">{formatWhen(t.last_used_at)}</TableCell>
                 <TableCell className="text-right">
-                  {t.revoked_at ? (
+                  {t.revoked_at || revokedIds.has(t.id) ? (
                     <Badge variant="secondary">Revoked</Badge>
                   ) : confirmRevoke === t.id ? (
                     <div className="flex justify-end gap-2">
