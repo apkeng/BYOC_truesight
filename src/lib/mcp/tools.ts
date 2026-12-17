@@ -1,6 +1,9 @@
 import "server-only";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getMcpTables, type McpTable } from "./schema";
+import { OBJECTS } from "@/lib/objects";
+import { runWorkflows } from "@/lib/workflows";
+import { runRecordTriggeredCadences } from "@/lib/cadences";
 
 /**
  * The gateway's tools. They run with the service role (RLS does not apply),
@@ -8,8 +11,10 @@ import { getMcpTables, type McpTable } from "./schema";
  * columns against the live schema, and updates/deletes must carry a filter
  * and may not touch more rows than the caller said to expect.
  *
- * Writes go straight to the database: app-side automation that runs on a
- * record save in the UI (workflows, cadence record triggers) does not fire.
+ * Inserts and updates on a CRM object table (leads, meetings, ...) run the
+ * same automation as a save in the UI: on-save workflows, then record-created/
+ * record-updated cadence triggers. A caller can pass run_automation: false
+ * for a silent data fix. Deletes run nothing, as in the UI.
  */
 
 const FILTER_OPS = ["eq", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "in", "is", "not_is"] as const;
@@ -19,6 +24,43 @@ type Filter = { column: string; op: FilterOp; value?: unknown };
 const MAX_SELECT = 500;
 const MAX_INSERT = 200;
 const MAX_CHANGE = 1000;
+
+/** Tables whose writes fire workflows and cadence triggers, as a UI save does. */
+const AUTOMATED_TABLES = new Set<string>(Object.values(OBJECTS).map((o) => o.table));
+
+const runAutomationSchema = {
+  type: "boolean",
+  default: true,
+  description:
+    "On CRM record tables (leads, meetings, ...), run the on-save workflows and record-triggered cadences for each written row, exactly as a save in the app does (they can send emails and enrol leads). Pass false for a silent data fix.",
+};
+
+/**
+ * Fires the save-time automation for rows the gateway just wrote. `previous`
+ * maps id -> the row before an update (absent on insert), which "on_change"
+ * workflows need. Rows are processed one by one, as the admin import does, so
+ * a workflow's field_update on one row cannot race another row's automation.
+ * Returns how many rows it ran for.
+ */
+async function runSaveAutomation(
+  db: ReturnType<typeof createAdminClient>,
+  tableName: string,
+  rows: Record<string, unknown>[],
+  previous: Map<string, Record<string, unknown>> | null
+): Promise<number> {
+  for (const row of rows) {
+    const before = previous ? (previous.get(String(row.id)) ?? null) : null;
+    await runWorkflows(db, tableName, row, before);
+    await runRecordTriggeredCadences(db, tableName, row, previous ? "updated" : "created");
+  }
+  return rows.length;
+}
+
+function wantsAutomation(table: McpTable, args: Record<string, unknown>): boolean {
+  if (args.run_automation !== undefined && typeof args.run_automation !== "boolean")
+    throw new McpToolError("'run_automation' must be true or false");
+  return AUTOMATED_TABLES.has(table.name) && args.run_automation !== false;
+}
 
 const filtersSchema = {
   type: "array",
@@ -80,6 +122,7 @@ export const MCP_TOOLS = [
       properties: {
         table: { type: "string" },
         rows: { type: "array", items: { type: "object" }, minItems: 1, maxItems: MAX_INSERT },
+        run_automation: runAutomationSchema,
       },
       required: ["table", "rows"],
     },
@@ -97,6 +140,7 @@ export const MCP_TOOLS = [
         values: { type: "object", description: "Column → new value." },
         max_rows: { type: "integer", minimum: 1, maximum: MAX_CHANGE, default: 1 },
         dry_run: { type: "boolean", default: false, description: "Only report how many rows match." },
+        run_automation: runAutomationSchema,
       },
       required: ["table", "filters", "values"],
     },
@@ -285,9 +329,17 @@ export async function runMcpTool(name: string, args: Record<string, unknown>): P
       if (!Array.isArray(args.rows) || args.rows.length === 0 || args.rows.length > MAX_INSERT)
         throw new McpToolError(`'rows' must be an array of 1 to ${MAX_INSERT} objects`);
       const rows = args.rows.map((r, i) => readRecord(table, r, `rows[${i}]`));
+      const automate = wantsAutomation(table, args);
       const { data, error } = await db.from(table.name).insert(rows).select();
       if (error) throw new McpToolError(error.message);
-      return { table: table.name, rowCount: data.length, result: { inserted: data.length, rows: data } };
+      const automated = automate
+        ? await runSaveAutomation(db, table.name, data as Record<string, unknown>[], null)
+        : 0;
+      return {
+        table: table.name,
+        rowCount: data.length,
+        result: { inserted: data.length, automation_ran_for: automated, rows: data },
+      };
     }
 
     case "update_rows":
@@ -313,9 +365,27 @@ export async function runMcpTool(name: string, args: Record<string, unknown>): P
         if (table.columns.some((c) => c.name === "updated_at") && !("updated_at" in values)) {
           values.updated_at = new Date().toISOString();
         }
+        const automate = wantsAutomation(table, args);
+        // Snapshot the rows before the write, for "on_change" workflows.
+        let previous: Map<string, Record<string, unknown>> | null = null;
+        if (automate) {
+          const { data: before, error: readError } = await applyFilters(
+            db.from(table.name).select("*"),
+            filters
+          ).range(0, maxRows - 1);
+          if (readError) throw new McpToolError(readError.message);
+          previous = new Map((before as Record<string, unknown>[]).map((r) => [String(r.id), r]));
+        }
         const { data, error } = await applyFilters(db.from(table.name).update(values), filters).select();
         if (error) throw new McpToolError(error.message);
-        return { table: table.name, rowCount: data.length, result: { updated: data.length, rows: data } };
+        const automated = previous
+          ? await runSaveAutomation(db, table.name, data as Record<string, unknown>[], previous)
+          : 0;
+        return {
+          table: table.name,
+          rowCount: data.length,
+          result: { updated: data.length, automation_ran_for: automated, rows: data },
+        };
       }
       const { data, error } = await applyFilters(db.from(table.name).delete(), filters).select();
       if (error) throw new McpToolError(error.message);
